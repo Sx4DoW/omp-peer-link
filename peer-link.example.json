@@ -1,0 +1,11 @@
+{
+  "self": "alice",
+  "bind": "10.8.0.5",
+  "token": "CHANGE-ME",
+  "peers": { "bob": "10.8.0.12" },
+  "projects": {
+    "web": { "port": 7501 },
+    "api": { "port": 7502, "dir": "/home/you/work/backend-api" }
+  },
+  "wake": []
+}
