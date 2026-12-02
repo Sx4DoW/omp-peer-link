@@ -1,9 +1,9 @@
 {
   "name": "omp-peer-link",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "scripts": { "test": "bun test/core.test.ts" },
-  "description": "Peer-to-peer messaging between omp sessions over a VPN",
+  "description": "Peer-to-peer messaging between omp sessions over any network",
   "omp": { "extensions": ["./src/index.ts"] }
 }

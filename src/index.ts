@@ -119,7 +119,7 @@ export default function peerLink(pi: ExtensionAPI) {
 		try {
 			listener = startListener(cfg, project, deliver);
 			ctx.ui.notify(
-				`peer-link: ${cfg.self}/${project} listening on ${cfg.bind}:${cfg.projects[project].port}` +
+				`peer-link: ${cfg.self}/${project} listening on ${cfg.bind ?? "0.0.0.0"}:${cfg.projects[project].port}` +
 					(cfg.wake?.includes(project) ? " (wakes the agent)" : " (passive)"),
 				"info",
 			);
@@ -138,7 +138,7 @@ export default function peerLink(pi: ExtensionAPI) {
 		name: "peer_send",
 		label: "Peer send",
 		description:
-			"Send a message to another person's omp session over the VPN (peer-to-peer). " +
+			"Send a message to another person's omp session over the network (peer-to-peer). " +
 			"Use only when your user asks you to contact a colleague. `to` is the colleague's name; " +
 			"the message goes to the session of the same project on their machine. " +
 			"If they are offline it is queued and retried; you are told when it is delivered or dropped.",
@@ -165,14 +165,18 @@ export default function peerLink(pi: ExtensionAPI) {
 
 	pi.registerCommand("peer-init", {
 		description:
-			"Create the peer-link config: /peer-init self=<name> bind=<vpn-ip> peer=<name>@<ip> project=<name>:<port>[:<dir>] [token=<t>] [wake=<project>]",
+			"Create the peer-link config: /peer-init self=<name> peer=<name>@<host> project=<name>:<port>[:<dir>] [key:<name>=<key>] [bind=<addr>] [wake=<project>]",
 		handler: async (args, ctx) => {
 			try {
-				const created = buildConfig(args.trim().split(/\s+/).filter(Boolean));
+				const words = args.trim().split(/\s+/).filter(Boolean);
+				const created = buildConfig(words);
 				await mkdir(dirname(CONFIG_PATH), { recursive: true });
 				await writeFile(CONFIG_PATH, `${JSON.stringify(created, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+				const fresh = Object.entries(created.peers).filter(([name]) => !words.some(w => w.startsWith(`key:${name}=`)));
+				const share = fresh.map(([name, p]) => `${name}: key:${created.self}=${p.key}`).join("; ");
 				ctx.ui.notify(
-					`peer-link: wrote ${CONFIG_PATH}. Share this token with your peers (private channel): ${created.token}. Restart omp to listen.`,
+					`peer-link: wrote ${CONFIG_PATH}. Restart omp to listen.` +
+						(share ? ` Give each peer their key over a private channel; they add it to their /peer-init. ${share}` : ""),
 					"info",
 				);
 			} catch (e) {
