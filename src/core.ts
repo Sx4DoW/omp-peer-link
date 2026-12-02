@@ -1,6 +1,6 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 export interface ProjectConfig {
 	port: number;
@@ -27,9 +27,12 @@ export const CONFIG_PATH = process.env.PEER_LINK_CONFIG ?? join(homedir(), ".age
 export const MAX_TEXT = 16_000;
 
 export async function loadConfig(path = CONFIG_PATH): Promise<Config> {
-	const raw = JSON.parse(await Bun.file(path).text()) as Partial<Config>;
+	return validateConfig(JSON.parse(await Bun.file(path).text()), path);
+}
+
+function validateConfig(raw: Partial<Config>, source: string): Config {
 	const fail = (m: string): never => {
-		throw new Error(`${path}: ${m}`);
+		throw new Error(`${source}: ${m}`);
 	};
 	if (!raw.self || typeof raw.self !== "string") fail("`self` missing");
 	if (!raw.bind || typeof raw.bind !== "string") fail("`bind` missing");
@@ -43,11 +46,52 @@ export async function loadConfig(path = CONFIG_PATH): Promise<Config> {
 	return raw as Config;
 }
 
+/**
+ * Builds a config from `key=value` words: self=, bind=, token= (generated if absent),
+ * peer=name@ip (repeatable), project=name:port[:dir] (repeatable), wake=project (repeatable).
+ */
+export function buildConfig(words: string[]): Config {
+	const raw: Config = { self: "", bind: "", token: "", peers: {}, projects: {} };
+	const wake: string[] = [];
+	for (const word of words) {
+		const eq = word.indexOf("=");
+		const key = word.slice(0, eq);
+		const value = word.slice(eq + 1);
+		if (eq < 1 || !value) throw new Error(`bad argument "${word}", expected key=value`);
+		if (key === "self") raw.self = value;
+		else if (key === "bind") raw.bind = value;
+		else if (key === "token") raw.token = value;
+		else if (key === "wake") wake.push(value);
+		else if (key === "peer") {
+			const at = value.indexOf("@");
+			if (at < 1 || at === value.length - 1) throw new Error(`peer must be name@ip, got "${value}"`);
+			raw.peers[value.slice(0, at)] = value.slice(at + 1);
+		} else if (key === "project") {
+			const m = value.match(/^([^:]+):(\d+)(?::(.+))?$/);
+			if (!m) throw new Error(`project must be name:port[:dir], got "${value}"`);
+			raw.projects[m[1]] = m[3] ? { port: Number(m[2]), dir: m[3] } : { port: Number(m[2]) };
+		} else throw new Error(`unknown key "${key}"`);
+	}
+	raw.token ||= randomBytes(24).toString("hex");
+	if (wake.length) raw.wake = wake;
+	return validateConfig(raw, "peer-init");
+}
+
+/** Slash-normalised and lower-cased, so Windows (backslashes) and macOS/Windows (case-insensitive) paths compare equal. */
+function normPath(p: string): string {
+	return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
 export function resolveProject(cfg: Config, cwd: string): string | undefined {
+	const here = normPath(cwd);
+	const leaf = here.slice(here.lastIndexOf("/") + 1);
 	let byName: string | undefined;
 	for (const [name, p] of Object.entries(cfg.projects)) {
-		if (p.dir && (cwd === p.dir || cwd.startsWith(`${p.dir}/`))) return name;
-		if (!byName && basename(cwd).toLowerCase() === name.toLowerCase()) byName = name;
+		if (p.dir) {
+			const dir = normPath(p.dir);
+			if (here === dir || here.startsWith(`${dir}/`)) return name;
+		}
+		if (!byName && leaf === name.toLowerCase()) byName = name;
 	}
 	return byName;
 }

@@ -1,6 +1,18 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { type Config, CONFIG_PATH, type Inbound, type Listener, loadConfig, resolveProject, sendOnce, startListener } from "./core";
+import {
+	buildConfig,
+	type Config,
+	CONFIG_PATH,
+	type Inbound,
+	type Listener,
+	loadConfig,
+	resolveProject,
+	sendOnce,
+	startListener,
+} from "./core";
 
 const RETRY_BASE_MS = 5_000;
 const RETRY_MAX_MS = 60_000;
@@ -148,6 +160,25 @@ export default function peerLink(pi: ExtensionAPI) {
 			const text = rest.join(" ");
 			if (!to || !text) return ctx.ui.notify("usage: /peer <name> <text>", "warning");
 			ctx.ui.notify(await submit(to, text, undefined, ctx), "info");
+		},
+	});
+
+	pi.registerCommand("peer-init", {
+		description:
+			"Create the peer-link config: /peer-init self=<name> bind=<vpn-ip> peer=<name>@<ip> project=<name>:<port>[:<dir>] [token=<t>] [wake=<project>]",
+		handler: async (args, ctx) => {
+			try {
+				const created = buildConfig(args.trim().split(/\s+/).filter(Boolean));
+				await mkdir(dirname(CONFIG_PATH), { recursive: true });
+				await writeFile(CONFIG_PATH, `${JSON.stringify(created, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+				ctx.ui.notify(
+					`peer-link: wrote ${CONFIG_PATH}. Share this token with your peers (private channel): ${created.token}. Restart omp to listen.`,
+					"info",
+				);
+			} catch (e) {
+				const err = e as NodeJS.ErrnoException;
+				ctx.ui.notify(err.code === "EEXIST" ? `peer-link: ${CONFIG_PATH} already exists, edit it by hand.` : `peer-link: ${err.message}`, "warning");
+			}
 		},
 	});
 }
