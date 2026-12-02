@@ -3,9 +3,7 @@
   "peers": {
     "bob": { "host": "bob.example.org", "key": "REPLACE-WITH-32-RANDOM-BYTES-IN-BASE64URL" }
   },
-  "projects": {
-    "web": { "port": 7501 },
-    "api": { "port": 7502, "dir": "/home/you/work/backend-api" }
-  },
-  "wake": []
+  "range": [7500, 7519],
+  "autostart": false,
+  "wake": false
 }

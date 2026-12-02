@@ -2,19 +2,15 @@ import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export type PortRange = [low: number, high: number];
+
 export interface PeerConfig {
-	/** Host name or IP address the peer's listener can be reached at. */
+	/** Host name or IP address the peer's listeners can be reached at. */
 	host: string;
 	/** 32-byte key shared with this peer only (base64url). Authenticates and encrypts every message, in both directions. */
 	key: string;
-	/** Per-project port overrides, for a peer reached through port forwarding. */
-	ports?: Record<string, number>;
-}
-
-export interface ProjectConfig {
-	port: number;
-	/** Optional absolute dir; otherwise the project name must equal the cwd's last folder (case-insensitive). */
-	dir?: string;
+	/** Port range that peer's sessions listen on, when it differs from `range` (e.g. port forwarding). */
+	range?: PortRange;
 }
 
 export interface Config {
@@ -24,13 +20,16 @@ export interface Config {
 	bind?: string;
 	/** name -> how to reach that peer and the key you share with them. */
 	peers: Record<string, PeerConfig>;
-	/** project -> listening port (the same on every machine unless a peer overrides it with `ports`) */
-	projects: Record<string, ProjectConfig>;
-	/** Projects where an incoming message wakes the agent; elsewhere it only lands in context for the next turn. */
-	wake?: string[];
+	/** Ports sessions listen on (a session takes the first free one) and that are probed on peers. Default 7500-7519. */
+	range?: PortRange;
+	/** Listen as soon as a session starts. Default off: a session listens only after `/peer-on`. */
+	autostart?: boolean;
+	/** Whether an incoming message starts an agent turn by default. Default off: it only lands in context. */
+	wake?: boolean;
 }
 
 export const CONFIG_PATH = process.env.PEER_LINK_CONFIG ?? join(homedir(), ".agents", "peer-link.json");
+export const DEFAULT_RANGE: PortRange = [7500, 7519];
 export const MAX_TEXT = 16_000;
 /** Requests older (or newer) than this are refused, which bounds replay. */
 export const MAX_SKEW_MS = 5 * 60_000;
@@ -41,6 +40,16 @@ export async function loadConfig(path = CONFIG_PATH): Promise<Config> {
 	return validateConfig(JSON.parse(await Bun.file(path).text()), path);
 }
 
+function validRange(r: unknown): r is PortRange {
+	return (
+		Array.isArray(r) &&
+		r.length === 2 &&
+		r.every(p => Number.isInteger(p) && p >= 1 && p <= 65535) &&
+		r[0] <= r[1] &&
+		r[1] - r[0] < 256
+	);
+}
+
 function validateConfig(raw: Partial<Config>, source: string): Config {
 	const fail = (m: string): never => {
 		throw new Error(`${source}: ${m}`);
@@ -48,16 +57,11 @@ function validateConfig(raw: Partial<Config>, source: string): Config {
 	if (!raw.self || typeof raw.self !== "string") fail("`self` missing");
 	if (raw.bind !== undefined && (!raw.bind || typeof raw.bind !== "string")) fail("`bind` must be an address");
 	if (!raw.peers || typeof raw.peers !== "object") fail("`peers` missing");
-	if (!raw.projects || typeof raw.projects !== "object") fail("`projects` missing");
+	if (raw.range !== undefined && !validRange(raw.range)) fail("`range` must be [low, high] ports, at most 256 wide");
 	for (const [name, p] of Object.entries(raw.peers)) {
 		if (!p?.host || typeof p.host !== "string") fail(`peer ${name}: \`host\` missing`);
 		if (typeof p.key !== "string" || !KEY_RE.test(p.key)) fail(`peer ${name}: \`key\` must be 32 bytes, base64url (43 chars)`);
-		for (const [project, port] of Object.entries(p.ports ?? {})) {
-			if (!Number.isInteger(port) || port < 1 || port > 65535) fail(`peer ${name}: invalid port for ${project}`);
-		}
-	}
-	for (const [name, p] of Object.entries(raw.projects)) {
-		if (!Number.isInteger(p?.port) || p.port < 1 || p.port > 65535) fail(`project ${name}: invalid port`);
+		if (p.range !== undefined && !validRange(p.range)) fail(`peer ${name}: \`range\` must be [low, high] ports, at most 256 wide`);
 	}
 	return raw as Config;
 }
@@ -65,12 +69,11 @@ function validateConfig(raw: Partial<Config>, source: string): Config {
 /**
  * Builds a config from `key=value` words: self=, bind= (optional), peer=name@host (repeatable),
  * key:<peer>=<key> (the key you already share with that peer; generated if absent),
- * project=name:port[:dir] (repeatable), wake=project (repeatable).
+ * range=low-high, autostart=true, wake=true.
  */
 export function buildConfig(words: string[]): Config {
-	const raw: Config = { self: "", peers: {}, projects: {} };
+	const raw: Config = { self: "", peers: {} };
 	const keys = new Map<string, string>();
-	const wake: string[] = [];
 	for (const word of words) {
 		const eq = word.indexOf("=");
 		const key = word.slice(0, eq);
@@ -78,43 +81,34 @@ export function buildConfig(words: string[]): Config {
 		if (eq < 1 || !value) throw new Error(`bad argument "${word}", expected key=value`);
 		if (key === "self") raw.self = value;
 		else if (key === "bind") raw.bind = value;
-		else if (key === "wake") wake.push(value);
+		else if (key === "autostart") raw.autostart = value === "true";
+		else if (key === "wake") raw.wake = value === "true";
 		else if (key.startsWith("key:")) keys.set(key.slice(4), value);
-		else if (key === "peer") {
+		else if (key === "range") {
+			const m = value.match(/^(\d+)-(\d+)$/);
+			if (!m) throw new Error(`range must be low-high, got "${value}"`);
+			raw.range = [Number(m[1]), Number(m[2])];
+		} else if (key === "peer") {
 			const at = value.indexOf("@");
 			if (at < 1 || at === value.length - 1) throw new Error(`peer must be name@host, got "${value}"`);
 			raw.peers[value.slice(0, at)] = { host: value.slice(at + 1), key: "" };
-		} else if (key === "project") {
-			const m = value.match(/^([^:]+):(\d+)(?::(.+))?$/);
-			if (!m) throw new Error(`project must be name:port[:dir], got "${value}"`);
-			raw.projects[m[1]] = m[3] ? { port: Number(m[2]), dir: m[3] } : { port: Number(m[2]) };
 		} else throw new Error(`unknown key "${key}"`);
 	}
 	for (const name of keys.keys()) {
 		if (!raw.peers[name]) throw new Error(`key:${name} given but there is no peer=${name}@host`);
 	}
 	for (const [name, peer] of Object.entries(raw.peers)) peer.key = keys.get(name) ?? randomBytes(32).toString("base64url");
-	if (wake.length) raw.wake = wake;
 	return validateConfig(raw, "peer-init");
 }
 
-/** Slash-normalised and lower-cased, so Windows (backslashes) and macOS/Windows (case-insensitive) paths compare equal. */
-function normPath(p: string): string {
-	return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+/** Letters, digits, `.`, `_`, `-` only, at most 40 chars: safe to show, log and put in a prompt. */
+export function sanitizeAlias(s: string): string {
+	return s.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "session";
 }
 
-export function resolveProject(cfg: Config, cwd: string): string | undefined {
-	const here = normPath(cwd);
-	const leaf = here.slice(here.lastIndexOf("/") + 1);
-	let byName: string | undefined;
-	for (const [name, p] of Object.entries(cfg.projects)) {
-		if (p.dir) {
-			const dir = normPath(p.dir);
-			if (here === dir || here.startsWith(`${dir}/`)) return name;
-		}
-		if (!byName && leaf === name.toLowerCase()) byName = name;
-	}
-	return byName;
+/** The session's name if it has one, else the last folder of its cwd (Windows or POSIX separators). */
+export function defaultAlias(sessionName: string | undefined, cwd: string): string {
+	return sanitizeAlias(sessionName?.trim() || cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "");
 }
 
 export interface Sealed {
@@ -155,66 +149,70 @@ export function open(key: Buffer, aad: string, env: unknown): Record<string, unk
 
 export interface Inbound {
 	from: string;
-	project: string;
+	/** The sender's session alias, if it gave one: reply with `session=<as>`. */
+	as?: string;
 	id: string;
 	text: string;
 }
 
 export interface Listener {
+	port: number;
+	alias: string;
 	stop(): void;
 }
 
 /**
- * Listens on cfg.bind (or all interfaces) at the project's port. Throws if the port is taken
- * (another session of the same project). Every request is `POST /v1` with a body sealed under the
- * sender's key; anything that does not authenticate gets the same 401. `onMessage` may throw:
- * the sender then gets a 503 and retries; the id is not marked as seen.
+ * Listens on the first free port of the range (cfg.bind, or all interfaces) as session `alias`.
+ * Throws when the range is full. Every request is `POST /v1` with a body sealed under the sender's key;
+ * anything that does not authenticate gets the same 401. `hello` answers with the alias (so peers can list
+ * sessions); `msg` must name this alias or gets a 409 (the port now belongs to another session).
+ * `onMessage` may throw: the sender then gets a 503 and retries; the id is not marked as seen.
  */
-export function startListener(cfg: Config, project: string, onMessage: (m: Inbound) => void): Listener {
+export function startListener(cfg: Config, alias: string, onMessage: (m: Inbound) => void): Listener {
 	const seen = new Set<string>();
 	const keys = new Map(Object.entries(cfg.peers).map(([name, p]) => [name, Buffer.from(p.key, "base64url")]));
-	const server = Bun.serve({
-		hostname: cfg.bind ?? "0.0.0.0",
-		port: cfg.projects[project].port,
-		maxRequestBodySize: 64 * 1024,
-		fetch: async req => {
-			if (req.method !== "POST" || new URL(req.url).pathname !== "/v1") return new Response("not found", { status: 404 });
-			let body: { from?: unknown };
-			try {
-				body = await req.json();
-			} catch {
-				return new Response("bad request", { status: 400 });
-			}
-			const from = typeof body.from === "string" ? body.from : "";
-			const key = keys.get(from);
-			const msg = key ? open(key, `req:${from}>${cfg.self}`, body) : undefined;
-			if (
-				!key ||
-				!msg ||
-				msg.project !== project ||
-				typeof msg.id !== "string" ||
-				typeof msg.ts !== "number" ||
-				Math.abs(Date.now() - msg.ts) > MAX_SKEW_MS
-			) {
-				return new Response("unauthorized", { status: 401 });
-			}
-			const id = msg.id;
-			const reply = () => Response.json(seal(key, `res:${from}>${cfg.self}`, { ok: true, id }));
-			if (msg.kind === "hello") return reply();
-			if (msg.kind !== "msg" || typeof msg.text !== "string" || !msg.text) return new Response("bad request", { status: 400 });
-			if (msg.text.length > MAX_TEXT) return new Response("too large", { status: 413 });
-			if (seen.has(`${from}:${id}`)) return reply();
-			try {
-				onMessage({ from, project, id, text: msg.text });
-			} catch {
-				return new Response("session unavailable", { status: 503 });
-			}
-			seen.add(`${from}:${id}`);
-			if (seen.size > 500) seen.delete(seen.values().next().value as string);
-			return reply();
-		},
-	});
-	return { stop: () => void server.stop(true) };
+	const [low, high] = cfg.range ?? DEFAULT_RANGE;
+
+	const fetchHandler = async (req: Request): Promise<Response> => {
+		if (req.method !== "POST" || new URL(req.url).pathname !== "/v1") return new Response("not found", { status: 404 });
+		let body: { from?: unknown };
+		try {
+			body = await req.json();
+		} catch {
+			return new Response("bad request", { status: 400 });
+		}
+		const from = typeof body.from === "string" ? body.from : "";
+		const key = keys.get(from);
+		const msg = key ? open(key, `req:${from}>${cfg.self}`, body) : undefined;
+		if (!key || !msg || typeof msg.id !== "string" || typeof msg.ts !== "number" || Math.abs(Date.now() - msg.ts) > MAX_SKEW_MS) {
+			return new Response("unauthorized", { status: 401 });
+		}
+		const id = msg.id;
+		const reply = (extra: object = {}) => Response.json(seal(key, `res:${from}>${cfg.self}`, { ok: true, id, ...extra }));
+		if (msg.kind === "hello") return reply({ alias });
+		if (msg.kind !== "msg" || typeof msg.text !== "string" || !msg.text) return new Response("bad request", { status: 400 });
+		if (msg.session !== alias) return new Response("session changed", { status: 409 });
+		if (msg.text.length > MAX_TEXT) return new Response("too large", { status: 413 });
+		if (seen.has(`${from}:${id}`)) return reply();
+		try {
+			onMessage({ from, as: typeof msg.as === "string" ? sanitizeAlias(msg.as) : undefined, id, text: msg.text });
+		} catch {
+			return new Response("session unavailable", { status: 503 });
+		}
+		seen.add(`${from}:${id}`);
+		if (seen.size > 500) seen.delete(seen.values().next().value as string);
+		return reply();
+	};
+
+	for (let port = low; port <= high; port++) {
+		try {
+			const server = Bun.serve({ hostname: cfg.bind ?? "0.0.0.0", port, maxRequestBodySize: 64 * 1024, fetch: fetchHandler });
+			return { port, alias, stop: () => void server.stop(true) };
+		} catch {
+			// port taken by another session or program: try the next one
+		}
+	}
+	throw new Error(`no free port in ${low}-${high}`);
 }
 
 export type SendResult =
@@ -222,48 +220,104 @@ export type SendResult =
 	| { kind: "unreachable"; reason: string }
 	| { kind: "rejected"; reason: string };
 
-/**
- * Handshake (`hello`) then delivery (`msg`). Each reply must authenticate under the shared key and echo the
- * request id, so a forged "ok" is not taken for an ack. Retry-safe: the receiver dedupes by id.
- */
-export async function sendOnce(
+type Exchange = { ok: true; reply: Record<string, unknown> } | { ok: false; result: SendResult };
+
+/** One sealed request/reply with `to` at `port`. The reply must authenticate under the shared key and echo the id. */
+async function exchange(
 	cfg: Config,
 	to: string,
-	project: string,
-	id: string,
-	text: string,
-	timeoutMs = 3000,
-): Promise<SendResult> {
+	port: number,
+	kind: "hello" | "msg",
+	callId: string,
+	extra: object,
+	timeoutMs: number,
+): Promise<Exchange> {
 	const peer = cfg.peers[to];
-	if (!peer) return { kind: "rejected", reason: `unknown peer ${to}` };
-	const host = peer.host.includes(":") && !peer.host.startsWith("[") ? `[${peer.host}]` : peer.host;
-	const url = `http://${host}:${peer.ports?.[project] ?? cfg.projects[project].port}/v1`;
 	const key = Buffer.from(peer.key, "base64url");
-
-	const call = async (kind: "hello" | "msg", callId: string, extra: object): Promise<SendResult | undefined> => {
-		const sealed = seal(key, `req:${cfg.self}>${to}`, { kind, id: callId, project, ts: Date.now(), ...extra });
-		const res = await fetch(url, {
+	const host = peer.host.includes(":") && !peer.host.startsWith("[") ? `[${peer.host}]` : peer.host;
+	const sealed = seal(key, `req:${cfg.self}>${to}`, { kind, id: callId, ts: Date.now(), ...extra });
+	let res: Response;
+	try {
+		res = await fetch(`http://${host}:${port}/v1`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ from: cfg.self, ...sealed }),
 			signal: AbortSignal.timeout(timeoutMs),
 		});
-		if (!res.ok) {
-			const detail = (await res.text()).slice(0, 100);
-			if (res.status >= 500) return { kind: "unreachable", reason: `${res.status} ${detail}` };
-			const hint =
-				res.status === 401
-					? ` (does ${to} list you as "${cfg.self}" with the same key, and is its clock within 5 min of yours?)`
-					: "";
-			return { kind: "rejected", reason: `${res.status} ${detail}${hint}` };
-		}
-		const reply = open(key, `res:${cfg.self}>${to}`, await res.json().catch(() => undefined));
-		return reply?.ok === true && reply.id === callId ? undefined : { kind: "rejected", reason: "reply failed authentication" };
-	};
-
-	try {
-		return (await call("hello", randomUUID(), {})) ?? (await call("msg", id, { text })) ?? { kind: "delivered" };
 	} catch (e) {
-		return { kind: "unreachable", reason: e instanceof Error ? e.message : String(e) };
+		return { ok: false, result: { kind: "unreachable", reason: e instanceof Error ? e.message : String(e) } };
 	}
+	if (!res.ok) {
+		const detail = `${res.status} ${(await res.text()).slice(0, 100)}`;
+		if (res.status >= 500 || res.status === 409) return { ok: false, result: { kind: "unreachable", reason: detail } };
+		const hint =
+			res.status === 401 ? ` (does ${to} list you as "${cfg.self}" with the same key, and is its clock within 5 min of yours?)` : "";
+		return { ok: false, result: { kind: "rejected", reason: detail + hint } };
+	}
+	const reply = open(key, `res:${cfg.self}>${to}`, await res.json().catch(() => undefined));
+	if (reply?.ok === true && reply.id === callId) return { ok: true, reply };
+	return { ok: false, result: { kind: "rejected", reason: "reply failed authentication" } };
+}
+
+export interface Found {
+	port: number;
+	alias: string;
+}
+
+/**
+ * Probes every port of the peer's range in parallel with an authenticated `hello`; sessions answer with their alias.
+ * `rejected` is the first authentication-type failure (wrong name or key), so it is not mistaken for "offline".
+ */
+export async function discover(cfg: Config, to: string, timeoutMs = 1500): Promise<{ sessions: Found[]; rejected?: string }> {
+	const [low, high] = cfg.peers[to].range ?? cfg.range ?? DEFAULT_RANGE;
+	const ports = Array.from({ length: high - low + 1 }, (_, i) => low + i);
+	const results = await Promise.all(ports.map(async port => ({ port, r: await exchange(cfg, to, port, "hello", randomUUID(), {}, timeoutMs) })));
+	const sessions: Found[] = [];
+	let rejected: string | undefined;
+	for (const { port, r } of results) {
+		if (r.ok && typeof r.reply.alias === "string") sessions.push({ port, alias: r.reply.alias });
+		else if (!r.ok && r.result.kind === "rejected") rejected ??= r.result.reason;
+	}
+	return { sessions, rejected };
+}
+
+/** Which session to talk to: `session` by alias or port; else the one with my own alias, else the only one. */
+function pick(found: Found[], to: string, session: string | undefined, mine: string | undefined): Found | string {
+	const list = found.map(f => `${f.alias} (port ${f.port})`).join(", ");
+	if (session) {
+		const wanted = session.toLowerCase();
+		const hits = found.filter(f => String(f.port) === wanted || f.alias.toLowerCase() === wanted);
+		if (hits.length === 1) return hits[0];
+		return hits.length ? `several sessions named "${session}" on ${to}: ${list}; pass the port instead` : `no session "${session}" on ${to}; active: ${list}`;
+	}
+	const same = found.filter(f => mine && f.alias.toLowerCase() === mine.toLowerCase());
+	if (same.length === 1) return same[0];
+	if (found.length === 1) return found[0];
+	return `${to} has several sessions, say which: ${list}`;
+}
+
+export interface SendOptions {
+	/** Target session on the peer, by alias or port. Omit to use the one named like `from`, or the only one. */
+	session?: string;
+	/** The sender's own session alias: tells the receiver where to reply. */
+	from?: string;
+}
+
+/**
+ * Finds the peer's sessions, picks one, then delivers and waits for the authenticated ack.
+ * Nothing found is `unreachable` (peer offline, or no session listening yet), so the caller can retry.
+ * Retry-safe: the receiver dedupes by id.
+ */
+export async function sendOnce(cfg: Config, to: string, id: string, text: string, opts: SendOptions = {}, timeoutMs = 3000): Promise<SendResult> {
+	if (!cfg.peers[to]) return { kind: "rejected", reason: `unknown peer ${to}` };
+	const { sessions, rejected } = await discover(cfg, to, Math.min(timeoutMs, 1500));
+	if (!sessions.length) {
+		return rejected
+			? { kind: "rejected", reason: rejected }
+			: { kind: "unreachable", reason: `no peer-link session found on ${to} (offline, or none ran /peer-on)` };
+	}
+	const target = pick(sessions, to, opts.session, opts.from);
+	if (typeof target === "string") return { kind: "rejected", reason: target };
+	const r = await exchange(cfg, to, target.port, "msg", id, { text, session: target.alias, as: opts.from }, timeoutMs);
+	return r.ok ? { kind: "delivered" } : r.result;
 }

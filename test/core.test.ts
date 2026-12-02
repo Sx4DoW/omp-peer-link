@@ -1,6 +1,6 @@
 // Plain script, run with: bun test/core.test.ts. Loopback 127.0.0.1 only (works on Linux, macOS, Windows).
 import { randomBytes } from "node:crypto";
-import { buildConfig, type Config, type Inbound, open, resolveProject, seal, sendOnce, startListener } from "../src/core";
+import { buildConfig, type Config, defaultAlias, discover, type Inbound, open, sanitizeAlias, seal, sendOnce, startListener } from "../src/core";
 
 const genKey = () => randomBytes(32).toString("base64url");
 const ok = (c: boolean, m: string) => {
@@ -18,114 +18,142 @@ const throws = (fn: () => unknown) => {
 
 /** alice (sender) and bob (receiver) share KEY; each config names the other under the name the other uses for itself. */
 const KEY = genKey();
-const alice = (port: number, key = KEY, extra: Partial<Config["peers"][string]> = {}): Config => ({
-	self: "alice",
-	peers: { bob: { host: "127.0.0.1", key, ...extra } },
-	projects: { proj: { port } },
-});
-const bob = (port: number, bind?: string): Config => ({
-	self: "bob",
-	bind,
-	peers: { alice: { host: "127.0.0.1", key: KEY } },
-	projects: { proj: { port } },
-});
+const KB = Buffer.from(KEY, "base64url");
+const alice = (range: [number, number], key = KEY): Config => ({ self: "alice", peers: { bob: { host: "127.0.0.1", key } }, range });
+const bob = (range: [number, number], bind?: string): Config => ({ self: "bob", bind, peers: { alice: { host: "127.0.0.1", key: KEY } }, range });
 
 /** Posts a hand-built request, as an attacker who captured traffic (or holds the key) could. */
-async function post(port: number, from: string, aad: string, payload: object, key = Buffer.from(KEY, "base64url")) {
-	const res = await fetch(`http://127.0.0.1:${port}/v1`, {
-		method: "POST",
-		body: JSON.stringify({ from, ...seal(key, aad, payload) }),
-	});
+async function post(port: number, from: string, aad: string, payload: object) {
+	const res = await fetch(`http://127.0.0.1:${port}/v1`, { method: "POST", body: JSON.stringify({ from, ...seal(KB, aad, payload) }) });
 	return res.status;
 }
-const fresh = (over: object = {}) => ({ kind: "msg", id: crypto.randomUUID(), project: "proj", ts: Date.now(), text: "hi", ...over });
+const fresh = (over: object = {}) => ({ kind: "msg", id: crypto.randomUUID(), session: "web", ts: Date.now(), text: "hi", ...over });
 
-const got: Inbound[] = [];
-let r = await sendOnce(alice(17501), "bob", "proj", "id0", "hi", 800);
-ok(r.kind === "unreachable", "offline -> unreachable");
+const got: (Inbound & { to: string })[] = [];
+const listen = (cfg: Config, alias: string) => startListener(cfg, alias, m => got.push({ ...m, to: alias }));
 
-const l = startListener(bob(17501), "proj", m => got.push(m));
-r = await sendOnce(alice(17501), "bob", "proj", "id1", "ciao", 2000);
-ok(r.kind === "delivered" && got.length === 1 && got[0].from === "alice" && got[0].text === "ciao", "delivered (default bind), sender authenticated by key");
-r = await sendOnce(alice(17501), "bob", "proj", "id1", "ciao", 2000);
+// --- discovery and addressing: ports 17600-17609, no hardcoded names
+const R1: [number, number] = [17600, 17609];
+let r = await sendOnce(alice(R1), "bob", "id0", "hi", {}, 800);
+ok(r.kind === "unreachable" && /no peer-link session/.test(r.reason), "nobody listening -> unreachable (retryable)");
+
+const web = listen(bob(R1), "web");
+ok(web.port === 17600 && web.alias === "web", "first session takes the first free port");
+r = await sendOnce(alice(R1), "bob", "id1", "ciao", { from: "my-session" }, 2000);
+ok(r.kind === "delivered" && got.length === 1 && got[0].from === "alice" && got[0].as === "my-session" && got[0].to === "web", "single session found and used without naming it; reply alias passed on");
+r = await sendOnce(alice(R1), "bob", "id1", "ciao", {}, 2000);
 ok(r.kind === "delivered" && got.length === 1, "retry of same id deduped");
-r = await sendOnce(alice(17501, genKey()), "bob", "proj", "id2", "x", 2000);
-ok(r.kind === "rejected" && /401/.test(r.reason) && /same key/.test(r.reason), "wrong key rejected with hint");
-const stranger = alice(17501);
+
+const api = listen(bob(R1), "api");
+ok(api.port === 17601, "second session takes the next free port");
+let found = await discover(alice(R1), "bob");
+ok(found.sessions.length === 2 && found.sessions[0].alias === "web" && found.sessions[1].alias === "api" && found.sessions[1].port === 17601, "discover lists every session with its alias");
+r = await sendOnce(alice(R1), "bob", "id2", "to api", { session: "API" }, 2000);
+ok(r.kind === "delivered" && got.at(-1)?.to === "api", "session by alias, case-insensitive");
+r = await sendOnce(alice(R1), "bob", "id3", "to web by port", { session: "17600" }, 2000);
+ok(r.kind === "delivered" && got.at(-1)?.to === "web", "session by port");
+r = await sendOnce(alice(R1), "bob", "id4", "x", {}, 2000);
+ok(r.kind === "rejected" && /several sessions/.test(r.reason) && /api/.test(r.reason) && /web/.test(r.reason), "several sessions, none named: rejected with the list");
+r = await sendOnce(alice(R1), "bob", "id5", "same name", { from: "Web" }, 2000);
+ok(r.kind === "delivered" && got.at(-1)?.to === "web", "defaults to the session with the sender's own alias");
+r = await sendOnce(alice(R1), "bob", "id6", "x", { session: "nope" }, 2000);
+ok(r.kind === "rejected" && /no session "nope"/.test(r.reason), "unknown session name rejected with the list");
+const api2 = listen(bob(R1), "api");
+r = await sendOnce(alice(R1), "bob", "id7", "x", { session: "api" }, 2000);
+ok(r.kind === "rejected" && /several sessions named "api"/.test(r.reason), "duplicate alias must be disambiguated by port");
+api2.stop();
+const full = [17608, 17608] as [number, number];
+const hog = Bun.serve({ hostname: "0.0.0.0", port: 17608, fetch: () => new Response("x") });
+ok(throws(() => listen(bob(full), "z")), "no free port in the range -> error");
+hog.stop(true);
+
+// --- authentication, still per pair
+r = await sendOnce(alice(R1, genKey()), "bob", "id8", "x", {}, 2000);
+ok(r.kind === "rejected" && /401/.test(r.reason) && /same key/.test(r.reason), "wrong key: rejected with a hint, not mistaken for offline");
+const stranger = alice(R1);
 stranger.self = "mallory";
-r = await sendOnce(stranger, "bob", "proj", "id3", "x", 2000);
-ok(r.kind === "rejected" && /401/.test(r.reason), "sender not listed by receiver rejected");
-r = await sendOnce(alice(17501), "bob", "proj", "id4", "x".repeat(16_001), 2000);
+r = await sendOnce(stranger, "bob", "id9", "x", {}, 2000);
+ok(r.kind === "rejected" && /401/.test(r.reason), "sender not listed by the receiver rejected");
+r = await sendOnce(alice(R1), "bob", "id10", "x".repeat(16_001), { session: "web" }, 2000);
 ok(r.kind === "rejected" && /413/.test(r.reason), "oversize rejected");
-ok(throws(() => startListener(bob(17501), "proj", () => {})), "second listener on same port throws");
-ok(got.length === 1, "nothing rejected reached the session");
-
-ok((await post(17501, "alice", "req:alice>bob", fresh())) === 200, "hand-built valid request is accepted (sanity)");
-ok((await post(17501, "alice", "req:alice>bob", fresh({ ts: Date.now() - 6 * 60_000 }))) === 401, "stale request (replay window) rejected");
-ok((await post(17501, "alice", "req:alice>bob", fresh({ ts: Date.now() + 6 * 60_000 }))) === 401, "future-dated request rejected");
-ok((await post(17501, "alice", "req:alice>bob", fresh({ project: "other" }))) === 401, "request for another project rejected");
-ok((await post(17501, "bob", "req:alice>bob", fresh())) === 401, "reflected request (direction swapped) rejected");
-ok((await post(17501, "alice", "res:alice>bob", fresh())) === 401, "reply replayed as a request rejected");
-const tampered = seal(Buffer.from(KEY, "base64url"), "req:alice>bob", fresh());
+const before = got.length;
+ok((await post(17600, "alice", "req:alice>bob", fresh())) === 200, "hand-built valid request is accepted (sanity)");
+ok((await post(17600, "alice", "req:alice>bob", fresh({ ts: Date.now() - 6 * 60_000 }))) === 401, "stale request rejected");
+ok((await post(17600, "alice", "req:alice>bob", fresh({ ts: Date.now() + 6 * 60_000 }))) === 401, "future-dated request rejected");
+ok((await post(17600, "alice", "req:alice>bob", fresh({ session: "api" }))) === 409, "message for another session on this port gets 409");
+ok((await post(17600, "bob", "req:alice>bob", fresh())) === 401, "reflected request (direction swapped) rejected");
+ok((await post(17600, "alice", "res:alice>bob", fresh())) === 401, "reply replayed as a request rejected");
+const tampered = seal(KB, "req:alice>bob", fresh());
 tampered.c = `${tampered.c.slice(0, -4)}AAAA`;
-const tres = await fetch("http://127.0.0.1:17501/v1", { method: "POST", body: JSON.stringify({ from: "alice", ...tampered }) });
+const tres = await fetch("http://127.0.0.1:17600/v1", { method: "POST", body: JSON.stringify({ from: "alice", ...tampered }) });
 ok(tres.status === 401, "tampered ciphertext rejected");
-ok((await fetch("http://127.0.0.1:17501/v1")).status === 404, "GET is not served");
-l.stop();
+ok((await fetch("http://127.0.0.1:17600/v1")).status === 404, "GET is not served");
+ok(got.length === before + 1, "only the one valid hand-built message reached the session");
+web.stop();
+api.stop();
 
-// Message text never appears on the wire in clear.
+// --- 409: the port was taken over by another session after discovery
+const swapped = listen(bob([17610, 17610]), "other");
+const stale = await post(17610, "alice", "req:alice>bob", fresh({ session: "web" }));
+ok(stale === 409, "a session that replaced the old one refuses messages addressed to the old alias");
+swapped.stop();
+
+// --- what is on the wire
 let wire = "";
 const sniff = Bun.serve({
 	hostname: "127.0.0.1",
-	port: 17502,
+	port: 17620,
 	fetch: async req => {
 		wire += await req.text();
 		return new Response("down", { status: 503 });
 	},
 });
-await sendOnce(alice(17502), "bob", "proj", "id5", "top-secret-text", 2000);
+await sendOnce(alice([17620, 17620]), "bob", "id11", "top-secret-text", {}, 2000);
 sniff.stop(true);
-ok(wire.length > 0 && !wire.includes("top-secret-text") && !wire.includes("proj"), "text and project are not visible on the wire");
+ok(wire.length > 0 && !wire.includes("top-secret-text"), "message text is not visible on the wire");
 
-// A peer without the key cannot fake an ack.
-const forger = Bun.serve({ hostname: "127.0.0.1", port: 17503, fetch: () => Response.json({ ok: true }) });
-r = await sendOnce(alice(17503), "bob", "proj", "id6", "x", 2000);
+const forger = Bun.serve({ hostname: "127.0.0.1", port: 17630, fetch: () => Response.json({ ok: true, alias: "web" }) });
+r = await sendOnce(alice([17630, 17630]), "bob", "id12", "x", {}, 2000);
 forger.stop(true);
-ok(r.kind === "rejected" && /authentication/.test(r.reason), "forged ack is not taken for delivery");
+ok(r.kind !== "delivered", "a forged reply (no key) is never taken for a session or a delivery");
 
+// --- delivery failures are retryable
 let failing = true;
-const l3 = startListener(bob(17504, "127.0.0.1"), "proj", () => {
+const flaky = startListener(bob([17640, 17640], "127.0.0.1"), "web", () => {
 	if (failing) throw new Error("busy");
 });
-r = await sendOnce(alice(17504), "bob", "proj", "id7", "x", 2000);
+r = await sendOnce(alice([17640, 17640]), "bob", "id13", "x", {}, 2000);
 ok(r.kind === "unreachable", "handler failure -> 503 -> retryable");
 failing = false;
-r = await sendOnce(alice(17504), "bob", "proj", "id7", "x", 2000);
+r = await sendOnce(alice([17640, 17640]), "bob", "id13", "x", {}, 2000);
 ok(r.kind === "delivered", "same id succeeds after recovery");
-l3.stop();
+flaky.stop();
 
-const l4 = startListener(bob(17506, "127.0.0.1"), "proj", m => got.push(m));
-r = await sendOnce(alice(17505, KEY, { ports: { proj: 17506 } }), "bob", "proj", "id8", "x", 2000);
-ok(r.kind === "delivered", "per-peer port override (port forwarding)");
-l4.stop();
+// --- per-peer range (port forwarding): sender probes the peer's own range, not its local one
+const fwd = listen(bob([17651, 17651]), "web");
+const aliceFwd = alice([17650, 17650]);
+aliceFwd.peers.bob.range = [17651, 17651];
+r = await sendOnce(aliceFwd, "bob", "id14", "x", {}, 2000);
+fwd.stop();
+ok(r.kind === "delivered", "per-peer range override");
 
-const sealed = seal(Buffer.from(KEY, "base64url"), "a", { x: 1 });
-ok(open(Buffer.from(KEY, "base64url"), "a", sealed)?.x === 1 && open(Buffer.from(KEY, "base64url"), "b", sealed) === undefined, "seal/open round trip, aad enforced");
+const sealed = seal(KB, "a", { x: 1 });
+ok(open(KB, "a", sealed)?.x === 1 && open(KB, "b", sealed) === undefined, "seal/open round trip, aad enforced");
 
-const rp = bob(1);
-rp.projects = { proj: { port: 1 }, win: { port: 2, dir: "C:\\Users\\Dev\\Work\\Backend\\" } };
-ok(resolveProject(rp, "/home/dev/work/Proj") === "proj", "project by cwd basename");
-ok(resolveProject(rp, "C:\\Users\\Dev\\Work\\PROJ") === "proj", "Windows path, case-insensitive basename");
-ok(resolveProject(rp, "c:\\users\\dev\\work\\backend\\src") === "win", "Windows dir match: backslashes, case, trailing slash");
-ok(resolveProject(rp, "C:\\Users\\Dev\\Work\\Backend-old") === undefined, "dir prefix needs a path boundary");
-ok(resolveProject(rp, "/tmp") === undefined, "no match -> undefined");
+// --- aliases and config
+ok(sanitizeAlias("my project/é!") === "my-project", "alias is reduced to safe characters");
+ok(sanitizeAlias("***") === "session" && sanitizeAlias("a".repeat(80)).length === 40, "empty alias falls back, long one is cut");
+ok(defaultAlias(undefined, "/home/dev/work/Proj/") === "Proj" && defaultAlias(undefined, "C:\\Users\\Dev\\Work\\Backend") === "Backend", "default alias: last folder, POSIX or Windows");
+ok(defaultAlias("  deploy fix ", "/x/y") === "deploy-fix", "default alias prefers the session name");
 
 const k2 = genKey();
-const built = buildConfig(["self=ann", "peer=bob@host.example.org", "peer=eve@[::1]", `key:eve=${k2}`, "project=proj:7501", "project=win:7502:C:\\w\\api", "wake=proj"]);
+const built = buildConfig(["self=ann", "peer=bob@host.example.org", "peer=eve@[::1]", `key:eve=${k2}`, "range=7600-7609", "autostart=true", "wake=true"]);
 ok(built.peers.bob.host === "host.example.org" && /^[\w-]{43}$/.test(built.peers.bob.key), "buildConfig generates a key for a peer without one");
 ok(built.peers.eve.key === k2 && built.peers.eve.host === "[::1]", "buildConfig keeps a supplied key");
-ok(built.projects.win.dir === "C:\\w\\api" && built.wake?.[0] === "proj" && built.bind === undefined, "buildConfig parses Windows dir, wake, optional bind");
-ok(throws(() => buildConfig(["self=a", "peer=b@h", "project=p:99999"])), "buildConfig rejects bad port");
-ok(throws(() => buildConfig(["self=a", "peer=nope", "project=p:1"])), "buildConfig rejects malformed peer");
-ok(throws(() => buildConfig(["self=a", "peer=b@h", "key:b=short", "project=p:1"])), "buildConfig rejects a bad key");
-ok(throws(() => buildConfig(["self=a", "peer=b@h", `key:zed=${k2}`, "project=p:1"])), "buildConfig rejects a key for an unknown peer");
+ok(built.range?.[0] === 7600 && built.range?.[1] === 7609 && built.autostart === true && built.wake === true && built.bind === undefined, "buildConfig parses range, autostart, wake");
+ok(throws(() => buildConfig(["self=a", "peer=b@h", "range=9000-1"])), "buildConfig rejects an inverted range");
+ok(throws(() => buildConfig(["self=a", "peer=b@h", "range=1000-2000"])), "buildConfig rejects a range wider than 256 ports");
+ok(throws(() => buildConfig(["self=a", "peer=nope"])), "buildConfig rejects malformed peer");
+ok(throws(() => buildConfig(["self=a", "peer=b@h", "key:b=short"])), "buildConfig rejects a bad key");
+ok(throws(() => buildConfig(["self=a", "peer=b@h", `key:zed=${k2}`])), "buildConfig rejects a key for an unknown peer");
+ok(throws(() => buildConfig(["self=a", "peer=b@h", "project=p:1"])), "buildConfig no longer knows `project=`");
