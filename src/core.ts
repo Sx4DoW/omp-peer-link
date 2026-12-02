@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { stripHidden } from "./sandbox";
 
 export type PortRange = [low: number, high: number];
 
@@ -26,9 +27,17 @@ export interface Config {
 	autostart?: boolean;
 	/** Whether an incoming message starts an agent turn by default. Default off: it only lands in context. */
 	wake?: boolean;
+	/**
+	 * What happens to a tool that is not read-only while the session holds untrusted peer input:
+	 * "ask" the user (default), "block" it, or "off" (no gate).
+	 */
+	sandbox?: "ask" | "block" | "off";
+	/** Keep gating until `/peer-trust`, not just until the user's next message. Default false. */
+	sticky?: boolean;
 }
 
-export const CONFIG_PATH = process.env.PEER_LINK_CONFIG ?? join(homedir(), ".agents", "peer-link.json");
+/** Read at call time, so PEER_LINK_CONFIG set after the module loaded (tests, launchers) is honored. */
+export const configPath = () => process.env.PEER_LINK_CONFIG ?? join(homedir(), ".agents", "peer-link.json");
 export const DEFAULT_RANGE: PortRange = [7500, 7519];
 export const MAX_TEXT = 16_000;
 /** Requests older (or newer) than this are refused, which bounds replay. */
@@ -36,7 +45,7 @@ export const MAX_SKEW_MS = 5 * 60_000;
 
 const KEY_RE = /^[A-Za-z0-9_-]{43}$/;
 
-export async function loadConfig(path = CONFIG_PATH): Promise<Config> {
+export async function loadConfig(path = configPath()): Promise<Config> {
 	return validateConfig(JSON.parse(await Bun.file(path).text()), path);
 }
 
@@ -58,6 +67,7 @@ function validateConfig(raw: Partial<Config>, source: string): Config {
 	if (raw.bind !== undefined && (!raw.bind || typeof raw.bind !== "string")) fail("`bind` must be an address");
 	if (!raw.peers || typeof raw.peers !== "object") fail("`peers` missing");
 	if (raw.range !== undefined && !validRange(raw.range)) fail("`range` must be [low, high] ports, at most 256 wide");
+	if (raw.sandbox !== undefined && !["ask", "block", "off"].includes(raw.sandbox)) fail("`sandbox` must be ask, block or off");
 	for (const [name, p] of Object.entries(raw.peers)) {
 		if (!p?.host || typeof p.host !== "string") fail(`peer ${name}: \`host\` missing`);
 		if (typeof p.key !== "string" || !KEY_RE.test(p.key)) fail(`peer ${name}: \`key\` must be 32 bytes, base64url (43 chars)`);
@@ -69,7 +79,7 @@ function validateConfig(raw: Partial<Config>, source: string): Config {
 /**
  * Builds a config from `key=value` words: self=, bind= (optional), peer=name@host (repeatable),
  * key:<peer>=<key> (the key you already share with that peer; generated if absent),
- * range=low-high, autostart=true, wake=true.
+ * range=low-high, autostart=true, wake=true, sandbox=ask|block|off, sticky=true.
  */
 export function buildConfig(words: string[]): Config {
 	const raw: Config = { self: "", peers: {} };
@@ -83,6 +93,8 @@ export function buildConfig(words: string[]): Config {
 		else if (key === "bind") raw.bind = value;
 		else if (key === "autostart") raw.autostart = value === "true";
 		else if (key === "wake") raw.wake = value === "true";
+		else if (key === "sticky") raw.sticky = value === "true";
+		else if (key === "sandbox") raw.sandbox = value as Config["sandbox"];
 		else if (key.startsWith("key:")) keys.set(key.slice(4), value);
 		else if (key === "range") {
 			const m = value.match(/^(\d+)-(\d+)$/);
@@ -222,6 +234,14 @@ export type SendResult =
 
 type Exchange = { ok: true; reply: Record<string, unknown> } | { ok: false; result: SendResult };
 
+const STATUS_TEXT: Record<number, string> = {
+	400: "bad request",
+	401: "unauthorized",
+	404: "not found",
+	409: "session changed",
+	413: "too large",
+	503: "session unavailable",
+};
 /** One sealed request/reply with `to` at `port`. The reply must authenticate under the shared key and echo the id. */
 async function exchange(
 	cfg: Config,
@@ -242,17 +262,19 @@ async function exchange(
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ from: cfg.self, ...sealed }),
+			redirect: "error",
 			signal: AbortSignal.timeout(timeoutMs),
 		});
 	} catch (e) {
-		return { ok: false, result: { kind: "unreachable", reason: e instanceof Error ? e.message : String(e) } };
+		return { ok: false, result: { kind: "unreachable", reason: stripHidden(e instanceof Error ? e.message : String(e)).slice(0, 120) } };
 	}
 	if (!res.ok) {
-		const detail = `${res.status} ${(await res.text()).slice(0, 100)}`;
-		if (res.status >= 500 || res.status === 409) return { ok: false, result: { kind: "unreachable", reason: detail } };
+		// Never echo the body: whoever answers on that port wrote it, and this text reaches the agent's context.
+		const reason = `${res.status} ${STATUS_TEXT[res.status] ?? "error"}`;
+		if (res.status >= 500 || res.status === 409) return { ok: false, result: { kind: "unreachable", reason } };
 		const hint =
 			res.status === 401 ? ` (does ${to} list you as "${cfg.self}" with the same key, and is its clock within 5 min of yours?)` : "";
-		return { ok: false, result: { kind: "rejected", reason: detail + hint } };
+		return { ok: false, result: { kind: "rejected", reason: reason + hint } };
 	}
 	const reply = open(key, `res:${cfg.self}>${to}`, await res.json().catch(() => undefined));
 	if (reply?.ok === true && reply.id === callId) return { ok: true, reply };
@@ -275,7 +297,7 @@ export async function discover(cfg: Config, to: string, timeoutMs = 1500): Promi
 	const sessions: Found[] = [];
 	let rejected: string | undefined;
 	for (const { port, r } of results) {
-		if (r.ok && typeof r.reply.alias === "string") sessions.push({ port, alias: r.reply.alias });
+		if (r.ok && typeof r.reply.alias === "string") sessions.push({ port, alias: sanitizeAlias(r.reply.alias) });
 		else if (!r.ok && r.result.kind === "rejected") rejected ??= r.result.reason;
 	}
 	return { sessions, rejected };

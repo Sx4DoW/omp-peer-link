@@ -5,5 +5,7 @@
   },
   "range": [7500, 7519],
   "autostart": false,
-  "wake": false
+  "wake": false,
+  "sandbox": "ask",
+  "sticky": false
 }
